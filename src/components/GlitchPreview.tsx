@@ -1,8 +1,9 @@
 'use client';
 
-import { forwardRef, useEffect, useRef, useImperativeHandle, useCallback } from 'react';
+import { forwardRef, useEffect, useRef, useImperativeHandle, useCallback, useState } from 'react';
 import { GlitchEffect } from '../types/glitch';
-import { applyGlitchEffects } from '../utils/glitchEffects';
+import { createRenderPipeline, RenderPipeline } from '../utils/renderPipeline';
+import { logWebGLCapabilities, getRecommendedRenderEngine } from '../utils/webglDetection';
 
 interface GlitchPreviewProps {
   image: HTMLImageElement | null;
@@ -14,80 +15,95 @@ interface GlitchPreviewProps {
 export interface GlitchPreviewRef {
   getCanvas: () => HTMLCanvasElement | null;
   redraw: () => void;
+  getFPS: () => number;
+  getMemoryUsage: () => number;
 }
 
 const GlitchPreview = forwardRef<GlitchPreviewRef, GlitchPreviewProps>(
   ({ image, effects, isProcessing, onProcessingChange }, ref) => {
     const canvasRef = useRef<HTMLCanvasElement>(null);
-    const animationRef = useRef<number | undefined>(undefined);
+    const renderPipelineRef = useRef<RenderPipeline | null>(null);
+    const [fps, setFps] = useState(0);
+    const [memoryUsage, setMemoryUsage] = useState(0);
+    const [renderEngine, setRenderEngine] = useState<string>('Unknown');
 
     useImperativeHandle(ref, () => ({
       getCanvas: () => canvasRef.current,
       redraw: () => {
-        if (canvasRef.current && image) {
-          drawImage();
+        if (canvasRef.current && image && renderPipelineRef.current) {
+          renderPipelineRef.current.queueRender(image, effects, 1);
         }
-      }
+      },
+      getFPS: () => fps,
+      getMemoryUsage: () => memoryUsage
     }));
 
-    const drawImage = useCallback(async () => {
-      if (!canvasRef.current || !image) return;
+    // Initialize render pipeline
+    useEffect(() => {
+      if (canvasRef.current && !renderPipelineRef.current) {
+        try {
+          renderPipelineRef.current = createRenderPipeline(canvasRef.current, {
+            targetFPS: 60,
+            debounceMs: 16,
+            maxMemoryMB: 100,
+            enableWebGL: true,
+            enableWASM: true
+          });
+          
+          // Detect which render engine is being used
+          const canvas = canvasRef.current;
+          logWebGLCapabilities(canvas);
+          
+          try {
+            const recommended = getRecommendedRenderEngine(canvas);
+            setRenderEngine(recommended.toUpperCase());
+          } catch (error) {
+            setRenderEngine('Error');
+          }
+        } catch (error) {
+          console.error('Failed to create render pipeline:', error);
+          setRenderEngine('Error');
+        }
+      }
 
-      const canvas = canvasRef.current;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
+      return () => {
+        if (renderPipelineRef.current) {
+          renderPipelineRef.current.dispose();
+          renderPipelineRef.current = null;
+        }
+      };
+    }, []);
+
+    // Update performance metrics
+    useEffect(() => {
+      if (!renderPipelineRef.current) return;
+
+      const interval = setInterval(() => {
+        setFps(renderPipelineRef.current!.getFPS());
+        setMemoryUsage(renderPipelineRef.current!.getMemoryUsage());
+      }, 1000);
+
+      return () => clearInterval(interval);
+    }, []);
+
+    const queueRender = useCallback(() => {
+      if (!renderPipelineRef.current || !image) return;
 
       onProcessingChange(true);
-
-      try {
-        // Set canvas size to match image
-        canvas.width = image.width;
-        canvas.height = image.height;
-
-        // Clear canvas
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-        // Draw original image
-        ctx.drawImage(image, 0, 0);
-
-        // Apply glitch effects
-        const enabledEffects = effects.filter(effect => effect.enabled);
-        if (enabledEffects.length > 0) {
-          await applyGlitchEffects(canvas, enabledEffects);
-        }
-      } catch (error) {
-        console.error('Error applying glitch effects:', error);
-      } finally {
+      
+      const requestId = renderPipelineRef.current.queueRender(image, effects, 0);
+      
+      // Simulate processing state (in real implementation, this would be handled by the pipeline)
+      setTimeout(() => {
         onProcessingChange(false);
-      }
+      }, 100);
     }, [image, effects, onProcessingChange]);
 
     useEffect(() => {
       if (image) {
-        drawImage();
+        queueRender();
       }
-    }, [image, effects, drawImage]);
-
-    // Handle jitter animation
-    useEffect(() => {
-      const hasJitter = effects.some(effect => 
-        effect.enabled && effect.type === 'jitter'
-      );
-
-      if (hasJitter && image) {
-        const animate = () => {
-          drawImage();
-          animationRef.current = requestAnimationFrame(animate);
-        };
-        animate();
-
-        return () => {
-          if (animationRef.current) {
-            cancelAnimationFrame(animationRef.current);
-          }
-        };
-      }
-    }, [effects, image, drawImage]);
+    }, [image, effects, queueRender]);
 
     return (
       <div className="bg-white/10 backdrop-blur-sm rounded-lg p-6 border border-white/20">
@@ -134,9 +150,17 @@ const GlitchPreview = forwardRef<GlitchPreviewRef, GlitchPreviewProps>(
         </div>
 
         {image && (
-          <div className="mt-4 text-sm text-white/60">
+          <div className="mt-4 text-sm text-white/60 space-y-1">
             <p>Size: {image.width} × {image.height}px</p>
             <p>Effects: {effects.filter(e => e.enabled).length} active</p>
+            <div className="flex justify-between">
+              <span>FPS: {fps}</span>
+              <span>Memory: {(memoryUsage / 1024 / 1024).toFixed(1)}MB</span>
+            </div>
+            <div className="flex justify-between">
+              <span>Engine: {renderEngine}</span>
+              <span>Queue: {renderPipelineRef.current?.getQueueLength() || 0}</span>
+            </div>
           </div>
         )}
       </div>
